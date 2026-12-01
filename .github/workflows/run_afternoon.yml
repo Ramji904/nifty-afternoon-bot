@@ -1,9 +1,6 @@
 name: Nifty Afternoon Bot (2PM - 3:25PM)
 
 on:
-  schedule:
-    # 08:20 UTC = 01:50 PM IST (Monday to Friday)
-    - cron: '20 8 * * 1-5'
   workflow_dispatch:
 
 permissions:
