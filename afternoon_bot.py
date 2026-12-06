@@ -8,6 +8,13 @@ import datetime as dt
 from zoneinfo import ZoneInfo
 from SmartApi import SmartConnect
 
+try:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment
+    HAS_OPENPYXL = True
+except ImportError:
+    HAS_OPENPYXL = False
+
 # ==========================================
 # 1. USER CONFIGURATION (GITHUB SECRETS)
 # ==========================================
@@ -24,9 +31,12 @@ TELEGRAM_CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 
 # Strategy Settings
 IST = ZoneInfo("Asia/Kolkata")
-CAPITAL_RISK_PCT = 0.25  # Rule 7: Use 25% of available capital per trade
-DEFAULT_PAPER_CAPITAL = 100000.0  # Used only in PAPER_MODE
-SL_LIMIT_BUFFER = 2.0  # Rs 2 buffer for SL-Limit orders
+MIN_PREMIUM = 200.0           # Rule 1: Pick first CE & PE strike with LTP > 200
+TRAIL_PROFIT_PCT = 1.15       # Rule 2: Move SL to Cost-to-Cost at +15% profit
+MIN_TRADE_CAPITAL = 25000.0   # Rule 3: Never deploy less than Rs 25,000
+MAX_TRADE_CAPITAL = 40000.0   # Rule 3: Target cap Rs 40,000
+DEFAULT_PAPER_CAPITAL = 100000.0
+SL_LIMIT_BUFFER = 2.0
 LOG_FILE = "afternoon_trade_log.csv"
 
 # ==========================================
@@ -43,6 +53,21 @@ def send_telegram(msg):
             requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": msg}, timeout=5)
         except Exception:
             pass
+
+def send_telegram_document(file_path, caption=""):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and os.path.isfile(file_path)):
+        return
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
+        with open(file_path, "rb") as f:
+            requests.post(
+                url,
+                data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption},
+                files={"document": f},
+                timeout=15
+            )
+    except Exception as e:
+        print(f"Telegram Document Error: {e}")
 
 def log_trade(session_name, symbol, qty, entry_price, exit_price, pnl, reason):
     file_exists = os.path.isfile(LOG_FILE)
@@ -61,15 +86,28 @@ def log_trade(session_name, symbol, qty, entry_price, exit_price, pnl, reason):
     except Exception as e:
         print(f"CSV Log Error: {e}")
 
-def send_monthly_summary():
+def is_last_trading_day_of_month(today_date):
+    next_day = today_date + dt.timedelta(days=1)
+    while next_day.month == today_date.month:
+        if next_day.weekday() < 5:  # Monday (0) to Friday (4)
+            return False
+        next_day += dt.timedelta(days=1)
+    return True
+
+def send_monthly_excel_report():
+    today_date = now_ist().date()
+    if not is_last_trading_day_of_month(today_date):
+        return
     if not os.path.isfile(LOG_FILE):
         return
-    current_month = now_ist().strftime("%Y-%m")
+
+    current_month = today_date.strftime("%Y-%m")
     mode = "PAPER" if PAPER_MODE else "LIVE"
+    rows = []
     total_pnl = 0.0
     wins = 0
     losses = 0
-    total_trades = 0
+    breakevens = 0
 
     try:
         with open(LOG_FILE, mode="r") as f:
@@ -78,21 +116,65 @@ def send_monthly_summary():
                 if row["Date"].startswith(current_month) and row["Mode"] == mode:
                     pnl = float(row["PnL"])
                     total_pnl += pnl
-                    total_trades += 1
                     if pnl > 0:
                         wins += 1
                     elif pnl < 0:
                         losses += 1
+                    else:
+                        breakevens += 1
+                    rows.append(row)
 
-        if total_trades > 0:
-            sign = "+" if total_pnl >= 0 else ""
-            send_telegram(
-                f"📊 [Afternoon 2PM Bot] Monthly P&L ({current_month} | {mode})\n"
-                f"Total Trades: {total_trades} (✅ {wins}W / ❌ {losses}L)\n"
-                f"Net Monthly P&L: {sign}₹{total_pnl:.2f}"
-            )
+        total_trades = len(rows)
+        if total_trades == 0:
+            return
+
+        win_rate = (wins / total_trades) * 100
+        sign = "+" if total_pnl >= 0 else ""
+        caption = (
+            f"📊 [Afternoon 2PM Bot] Monthly Excel Report ({current_month} | {mode})\n"
+            f"Trades: {total_trades} (✅ {wins}W | 🔒 {breakevens}BE | ❌ {losses}L)\n"
+            f"Win Rate: {win_rate:.1f}% | Net P&L: {sign}₹{total_pnl:.2f}"
+        )
+
+        if HAS_OPENPYXL:
+            excel_filename = f"Afternoon_2PM_PnL_{current_month}.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = f"PnL_{current_month}"
+
+            headers = ["Date", "Time", "Mode", "Session", "Symbol", "Qty", "Entry", "Exit", "PnL", "Reason"]
+            ws.append(headers)
+
+            header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+            header_font = Font(color="FFFFFF", bold=True)
+            for col_idx in range(1, len(headers) + 1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center")
+
+            for r in rows:
+                ws.append([
+                    r["Date"], r["Time"], r["Mode"], r["Session"], r["Symbol"],
+                    int(r["Qty"]), float(r["Entry"]), float(r["Exit"]), float(r["PnL"]), r["Reason"]
+                ])
+
+            ws.append([])
+            ws.append(["SUMMARY", "", "", "", "", "", "", "", "", ""])
+            ws.append(["Total Trades", total_trades, "Wins", wins, "Cost-to-Cost", breakevens, "Losses", losses, "Net PnL", round(total_pnl, 2)])
+            ws.cell(row=ws.max_row, column=10).font = Font(bold=True)
+
+            for col in ws.columns:
+                max_len = max(len(str(cell.value or "")) for cell in col)
+                ws.column_dimensions[col[0].column_letter].width = max_len + 4
+
+            wb.save(excel_filename)
+            send_telegram_document(excel_filename, caption)
+            os.remove(excel_filename)
+        else:
+            send_telegram_document(LOG_FILE, caption + "\n(Note: Add 'openpyxl' in workflow for .xlsx format)")
     except Exception as e:
-        print(f"Monthly Summary Error: {e}")
+        print(f"Monthly Excel Report Error: {e}")
 
 def round_tick(price, tick=0.05):
     return round(round(price / tick) * tick, 2)
@@ -131,12 +213,10 @@ def get_available_capital(obj):
     rms = obj.rmsLimit()
     return float(rms["data"]["availablecash"])
 
-def find_first_itm_contracts(scrip_master, spot_price):
+def find_contracts_above_200(obj, scrip_master, spot_price):
     atm = round(spot_price / 50) * 50
-    ce_strike = (atm - 50) * 100
-    pe_strike = (atm + 50) * 100
-
     today = now_ist().date()
+
     nifty_opts = [
         s for s in scrip_master
         if s["name"] == "NIFTY" and s["exch_seg"] == "NFO" and s["instrumenttype"] == "OPTIDX"
@@ -147,9 +227,49 @@ def find_first_itm_contracts(scrip_master, spot_price):
     )
     nearest_expiry = next(e for e in expiries if e >= today).strftime("%d%b%Y").upper()
 
-    ce = next(s for s in nifty_opts if s["expiry"] == nearest_expiry and float(s["strike"]) == ce_strike and s["symbol"].endswith("CE"))
-    pe = next(s for s in nifty_opts if s["expiry"] == nearest_expiry and float(s["strike"]) == pe_strike and s["symbol"].endswith("PE"))
-    return ce, pe
+    ce_map = {
+        float(s["strike"]): s for s in nifty_opts
+        if s["expiry"] == nearest_expiry and s["symbol"].endswith("CE")
+    }
+    pe_map = {
+        float(s["strike"]): s for s in nifty_opts
+        if s["expiry"] == nearest_expiry and s["symbol"].endswith("PE")
+    }
+
+    selected_ce, ce_ltp = None, None
+    selected_pe, pe_ltp = None, None
+
+    # Step from ATM into ITM strikes until first LTP > 200 is found
+    for step in range(0, 16):
+        ce_strike = float((atm - step * 50) * 100)
+        if ce_strike in ce_map:
+            cand = ce_map[ce_strike]
+            ltp = get_ltp_safe(obj, cand["symbol"], cand["token"])
+            if ltp is not None and ltp > MIN_PREMIUM:
+                selected_ce, ce_ltp = cand, ltp
+                break
+            time.sleep(0.15)
+
+    for step in range(0, 16):
+        pe_strike = float((atm + step * 50) * 100)
+        if pe_strike in pe_map:
+            cand = pe_map[pe_strike]
+            ltp = get_ltp_safe(obj, cand["symbol"], cand["token"])
+            if ltp is not None and ltp > MIN_PREMIUM:
+                selected_pe, pe_ltp = cand, ltp
+                break
+            time.sleep(0.15)
+
+    return selected_ce, ce_ltp, selected_pe, pe_ltp
+
+def calculate_lots_and_qty(trigger_price, lot_size):
+    one_lot_cost = trigger_price * lot_size
+    lots = max(1, math.ceil(MIN_TRADE_CAPITAL / one_lot_cost))
+    if (lots * one_lot_cost > MAX_TRADE_CAPITAL) and ((lots - 1) * one_lot_cost >= MIN_TRADE_CAPITAL):
+        lots -= 1
+    qty = lots * lot_size
+    deployed_capital = lots * one_lot_cost
+    return lots, qty, deployed_capital
 
 # ==========================================
 # 3. ORDER WRAPPERS (PAPER + LIVE)
@@ -218,38 +338,29 @@ def parse_order_status(orders, order_id):
 # ==========================================
 def run_trade_cycle(obj, scrip_master, session_name):
     spot = get_nifty_spot(obj)
-    ce, pe = find_first_itm_contracts(scrip_master, spot)
+    ce, ce_ltp, pe, pe_ltp = find_contracts_above_200(obj, scrip_master, spot)
 
-    ce_ltp = get_ltp_safe(obj, ce["symbol"], ce["token"])
-    pe_ltp = get_ltp_safe(obj, pe["symbol"], pe["token"])
-    if ce_ltp is None or pe_ltp is None:
-        send_telegram(f"⚠️ {session_name}: Failed to fetch initial LTP. Skipping session.")
+    if ce is None or pe is None or ce_ltp is None or pe_ltp is None:
+        send_telegram(f"⚠️ {session_name}: Could not find CE/PE strike with LTP > ₹{MIN_PREMIUM:.0f}. Skipping session.")
         return False
 
     ce_trigger = round_tick(ce_ltp * 1.2)
     pe_trigger = round_tick(pe_ltp * 1.2)
-
-    capital = get_available_capital(obj)
-    alloc_capital = capital * CAPITAL_RISK_PCT
     lot_size = int(ce["lotsize"])
 
-    ce_lots = int(alloc_capital // (ce_trigger * lot_size))
-    pe_lots = int(alloc_capital // (pe_trigger * lot_size))
+    ce_lots, ce_qty, ce_cap = calculate_lots_and_qty(ce_trigger, lot_size)
+    pe_lots, pe_qty, pe_cap = calculate_lots_and_qty(pe_trigger, lot_size)
 
-    if ce_lots < 1 or pe_lots < 1:
-        send_telegram(
-            f"⚠️ {session_name}: Insufficient allocated capital (₹{alloc_capital:.0f}) for 1 lot. "
-            f"CE needs ₹{ce_trigger * lot_size:.0f}, PE needs ₹{pe_trigger * lot_size:.0f}. Skipping."
-        )
-        return False
-
-    ce_qty = ce_lots * lot_size
-    pe_qty = pe_lots * lot_size
+    if not PAPER_MODE:
+        avail_cap = get_available_capital(obj)
+        if max(ce_cap, pe_cap) > avail_cap:
+            send_telegram(f"⚠️ {session_name}: Available cash ₹{avail_cap:.0f} is below required ₹{max(ce_cap, pe_cap):.0f}. Skipping.")
+            return False
 
     send_telegram(
         f"🚀 {session_name} Setup | Spot: {spot}\n"
-        f"CE: {ce['symbol']} | LTP: {ce_ltp} -> Buy @ {ce_trigger} ({ce_lots} lots)\n"
-        f"PE: {pe['symbol']} | LTP: {pe_ltp} -> Buy @ {pe_trigger} ({pe_lots} lots)"
+        f"CE: {ce['symbol']} | LTP: ₹{ce_ltp} -> Buy @ ₹{ce_trigger} ({ce_lots} lots | ₹{ce_cap:,.0f})\n"
+        f"PE: {pe['symbol']} | LTP: ₹{pe_ltp} -> Buy @ ₹{pe_trigger} ({pe_lots} lots | ₹{pe_cap:,.0f})"
     )
 
     ce_order_id = place_sl_limit_order(obj, ce["symbol"], ce["token"], "BUY", ce_qty, ce_trigger, ce_trigger + SL_LIMIT_BUFFER)
@@ -265,11 +376,11 @@ def run_trade_cycle(obj, scrip_master, session_name):
             cur_pe = get_ltp_safe(obj, pe["symbol"], pe["token"])
             if cur_ce is not None and cur_ce >= ce_trigger:
                 active_leg, entry_price, active_qty = ce, ce_trigger, ce_qty
-                send_telegram(f"✅ [PAPER - 2PM] CE Triggered @ {entry_price}. PE Cancelled.")
+                send_telegram(f"✅ [PAPER - 2PM] CE Triggered @ ₹{entry_price}. PE Cancelled.")
                 break
             elif cur_pe is not None and cur_pe >= pe_trigger:
                 active_leg, entry_price, active_qty = pe, pe_trigger, pe_qty
-                send_telegram(f"✅ [PAPER - 2PM] PE Triggered @ {entry_price}. CE Cancelled.")
+                send_telegram(f"✅ [PAPER - 2PM] PE Triggered @ ₹{entry_price}. CE Cancelled.")
                 break
         else:
             orders = fetch_order_book_safe(obj)
@@ -280,17 +391,17 @@ def run_trade_cycle(obj, scrip_master, session_name):
                 if ce_status == "complete" and pe_status == "complete":
                     place_market_exit(obj, pe["symbol"], pe["token"], pe_qty)
                     active_leg, entry_price, active_qty = ce, ce_avg, ce_qty
-                    send_telegram(f"⚠️ [2PM] Both legs triggered simultaneously! Kept CE @ {entry_price}, Market-Exited PE.")
+                    send_telegram(f"⚠️ [2PM] Both legs triggered simultaneously! Kept CE @ ₹{entry_price}, Market-Exited PE.")
                     break
                 elif ce_status == "complete":
                     cancel_order(obj, pe_order_id, "STOPLOSS")
                     active_leg, entry_price, active_qty = ce, ce_avg, ce_qty
-                    send_telegram(f"✅ [2PM] CE Executed @ {entry_price}. PE Cancelled.")
+                    send_telegram(f"✅ [2PM] CE Executed @ ₹{entry_price}. PE Cancelled.")
                     break
                 elif pe_status == "complete":
                     cancel_order(obj, ce_order_id, "STOPLOSS")
                     active_leg, entry_price, active_qty = pe, pe_avg, pe_qty
-                    send_telegram(f"✅ [2PM] PE Executed @ {entry_price}. CE Cancelled.")
+                    send_telegram(f"✅ [2PM] PE Executed @ ₹{entry_price}. CE Cancelled.")
                     break
                 elif ce_status in ("rejected", "cancelled") and pe_status in ("rejected", "cancelled"):
                     send_telegram(f"❌ {session_name}: Both entry orders rejected/cancelled. Aborting cycle.")
@@ -303,13 +414,17 @@ def run_trade_cycle(obj, scrip_master, session_name):
         send_telegram(f"⏹ {session_name}: No trigger before 3:25 PM. Pending orders cancelled.")
         return True
 
-    sl_price = round_tick(entry_price * 0.9)
-    tgt_price = round_tick(entry_price * 1.2)
+    sl_price = round_tick(entry_price * 0.90)
+    trail_trigger = round_tick(entry_price * TRAIL_PROFIT_PCT)
+    tgt_price = round_tick(entry_price * 1.20)
+    sl_trailed_to_cost = False
 
     sl_order_id = place_sl_limit_order(
         obj, active_leg["symbol"], active_leg["token"], "SELL", active_qty, sl_price, sl_price - SL_LIMIT_BUFFER
     )
-    send_telegram(f"🛡 [2PM] Broker SL set @ {sl_price} | 🎯 Virtual Target set @ {tgt_price}")
+    send_telegram(
+        f"🛡 [2PM] Initial SL @ ₹{sl_price} (-10%) | 🔒 Cost-Trail @ ₹{trail_trigger} (+15%) | 🎯 Target @ ₹{tgt_price} (+20%)"
+    )
 
     while True:
         now = now_ist().time()
@@ -321,74 +436,15 @@ def run_trade_cycle(obj, scrip_master, session_name):
             exit_p = ltp if ltp is not None else entry_price
             pnl = (exit_p - entry_price) * active_qty
             log_trade(session_name, active_leg["symbol"], active_qty, entry_price, exit_p, pnl, "3:25 PM Exit")
-            send_telegram(f"⏰ [2PM] 3:25 PM Auto Exit @ {exit_p} | Est P&L: ₹{pnl:.2f}")
+            send_telegram(f"⏰ [2PM] 3:25 PM Auto Exit @ ₹{exit_p} | Est P&L: ₹{pnl:.2f}")
             return True
 
-        if PAPER_MODE:
-            if ltp is not None:
-                if ltp >= tgt_price:
-                    pnl = (tgt_price - entry_price) * active_qty
-                    log_trade(session_name, active_leg["symbol"], active_qty, entry_price, tgt_price, pnl, "Target Hit")
-                    send_telegram(f"🎯 [PAPER - 2PM] TARGET HIT @ {tgt_price} | P&L: +₹{pnl:.2f}")
-                    return True
-                elif ltp <= sl_price:
-                    pnl = (sl_price - entry_price) * active_qty
-                    log_trade(session_name, active_leg["symbol"], active_qty, entry_price, sl_price, pnl, "SL Hit")
-                    send_telegram(f"🛑 [PAPER - 2PM] SL HIT @ {sl_price} | P&L: ₹{pnl:.2f}")
-                    return True
-        else:
-            orders = fetch_order_book_safe(obj)
-            sl_stat, sl_avg = parse_order_status(orders, sl_order_id)
-
-            if sl_stat == "complete":
-                pnl = (sl_avg - entry_price) * active_qty
-                log_trade(session_name, active_leg["symbol"], active_qty, entry_price, sl_avg, pnl, "SL Hit")
-                send_telegram(f"🛑 [2PM] SL HIT on {active_leg['symbol']} @ {sl_avg} | P&L: ₹{pnl:.2f}")
-                return True
-
-            if sl_stat == "rejected":
-                send_telegram(f"🚨 [2PM] CRITICAL: SL Order REJECTED for {active_leg['symbol']}! Executing Market Exit.")
-                place_market_exit(obj, active_leg["symbol"], active_leg["token"], active_qty)
-                exit_p = ltp if ltp is not None else entry_price
-                pnl = (exit_p - entry_price) * active_qty
-                log_trade(session_name, active_leg["symbol"], active_qty, entry_price, exit_p, pnl, "SL Rejected Exit")
-                return True
-
-            if ltp is not None:
-                if ltp >= tgt_price:
-                    cancel_order(obj, sl_order_id, "STOPLOSS")
-                    place_market_exit(obj, active_leg["symbol"], active_leg["token"], active_qty)
-                    pnl = (ltp - entry_price) * active_qty
-                    log_trade(session_name, active_leg["symbol"], active_qty, entry_price, ltp, pnl, "Target Hit")
-                    send_telegram(f"🎯 [2PM] TARGET HIT on {active_leg['symbol']} @ {ltp} | Est P&L: +₹{pnl:.2f}")
-                    return True
-
-                if ltp <= (sl_price - 1.5):
-                    cancel_order(obj, sl_order_id, "STOPLOSS")
-                    place_market_exit(obj, active_leg["symbol"], active_leg["token"], active_qty)
-                    pnl = (ltp - entry_price) * active_qty
-                    log_trade(session_name, active_leg["symbol"], active_qty, entry_price, ltp, pnl, "Watchdog Exit")
-                    send_telegram(f"🚨 [2PM] Watchdog Triggered! Emergency Market Exit @ {ltp}")
-                    return True
-
-        time.sleep(1)
-
-# ==========================================
-# 5. MAIN SCHEDULER (2:00 PM TO 3:25 PM)
-# ==========================================
-def main():
-    obj = login_angel()
-    scrip_master = get_scrip_master()
-
-    send_telegram("⏳ [Afternoon 2PM Bot] Waiting for 2:00 PM IST setup...")
-    while now_ist().time() < dt.time(14, 0):
-        time.sleep(1)
-
-    run_trade_cycle(obj, scrip_master, "2:00 PM Afternoon Trade")
-
-    send_monthly_summary()
-    send_telegram("🏁 [Afternoon 2PM Bot] Session complete. Shutting down until tomorrow.")
-
-if __name__ == "__main__":
-    main()
+        # Rule 2: Move SL to Cost-to-Cost once +15% profit is reached
+        if ltp is not None and not sl_trailed_to_cost and ltp >= trail_trigger:
+            new_sl = round_tick(entry_price)
+            if not PAPER_MODE:
+                cancel_order(obj, sl_order_id, "STOPLOSS")
+                sl_order_id = place_sl_limit_order(
+                    obj, active_leg["symbol"],
+        
   
